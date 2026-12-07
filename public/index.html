@@ -37,7 +37,12 @@
             <div><dt>今日已背</dt><dd id="finished">0</dd></div>
           </dl>
           <button id="start" class="primary wide" type="button">开始背诵</button>
+          <p id="deferred" class="muted" hidden></p>
           <p id="overview-next" class="muted" hidden></p>
+        </div>
+        <div class="plan-actions">
+          <button id="open-pick" class="outline" type="button">选卡背诵</button>
+          <button id="open-limits" class="outline" type="button">学习设置</button>
         </div>
       </div>
     </section>
@@ -62,6 +67,41 @@
       </div>
     </section>
   </main>
+  <dialog id="limits-dialog" aria-labelledby="limits-heading">
+    <form id="limits-form">
+      <div class="dialog-heading"><h2 id="limits-heading">学习设置</h2><button id="close-limits" class="outline" type="button">关闭</button></div>
+      <p id="limits-deck" class="muted"></p>
+      <div class="selectors">
+        <label>每日新学上限 <input id="new-limit" type="number" min="0" step="1" inputmode="numeric" required></label>
+        <label>每日复习上限 <input id="review-limit" type="number" min="0" step="1" inputmode="numeric" placeholder="留空不限"></label>
+      </div>
+      <p class="muted">本牌组各章节共用额度。填 0 暂停对应的今日计划。</p>
+      <p id="limits-error" role="alert" class="error-note" hidden></p>
+      <div class="dialog-actions"><button id="save-limits" class="primary" type="submit">保存设置</button></div>
+    </form>
+  </dialog>
+  <dialog id="pick-dialog" aria-labelledby="pick-heading">
+    <div class="dialog-heading"><h2 id="pick-heading">选卡背诵</h2><button id="close-pick" class="outline" type="button">关闭</button></div>
+    <p id="pick-scope" class="muted"></p>
+    <form id="pick-order">
+      <label>筛选卡片
+        <select id="pick-filter">
+          <option value="new">未学</option>
+          <option value="due">已到期</option>
+          <option value="all">全部</option>
+        </select>
+      </label>
+      <label>目标数量 <input id="pick-count" type="number" min="1" step="1" inputmode="numeric" required value="20"></label>
+      <button id="pick-first" class="outline" type="submit">按顺序选</button>
+    </form>
+    <p id="pick-status" class="muted" role="status"></p>
+    <div id="pick-list" class="pick-list" role="group" aria-label="卡片列表"></div>
+    <p id="pick-error" role="alert" class="error-note" hidden></p>
+    <div class="dialog-actions">
+      <button id="pick-clear" class="outline" type="button">清空选择</button>
+      <button id="pick-start" class="primary" type="button">开始背所选卡片</button>
+    </div>
+  </dialog>
   <dialog id="import-dialog">
     <form id="import-form">
       <div class="dialog-heading"><h2>导入牌组</h2><button id="close-import" class="outline" type="button">关闭</button></div>

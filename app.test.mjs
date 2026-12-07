@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -109,11 +109,52 @@ test('real HTTP service imports, rejects stale reviews and persists progress acr
   assert.equal(readdirSync(join(directory, 'backups')).length, 1);
   await stop();
   url = await start();
-  assert.equal((await get('/api/state', await login(url))).finished, 1);
+  let cookie = await login(url);
+  const reopened = await get('/api/state', cookie);
+  assert.equal(reopened.finished, 1);
+  assert.deepEqual(reopened.settings, { newLimit: 20, reviewLimit: null });
+
+  const deckId = imported.deckId;
+  const listed = await get('/api/cards?deck=' + deckId, cookie);
+  assert.deepEqual(listed.map(card => [card.id, card.status]), [['a', 'scheduled'], ['b', 'new']]);
+  const scoped = await get('/api/cards?deck=' + deckId + '&chapter=' + encodeURIComponent('第二章'), cookie);
+  assert.deepEqual(scoped.map(card => card.id), ['b']);
+  assert.equal(Object.hasOwn(listed[0], 'back'), false);
+  const limits = { deckId, newLimit: 0, reviewLimit: 1 };
+  assert.equal((await post('/api/limits', cookie, { ...limits, newLimit: -1 })).status, 400);
+  const savedLimits = await post('/api/limits', cookie, limits);
+  assert.equal(savedLimits.status, 200);
+  assert.equal((await savedLimits.json()).fresh, 0);
+  assert.equal((await get('/api/state?deck=' + deckId + '&card=b', cookie)).card.sourceId, 'b');
+  assert.equal((await post('/api/review', cookie, { deckId, cardId: 'b', reps: 0, rating: 3 })).status, 409);
+  const manual = await post('/api/review', cookie, { deckId, cardId: 'b', reps: 0, rating: 3, nextCardId: '' });
+  assert.equal(manual.status, 200);
+  const completed = await manual.json();
+  assert.equal(completed.finished, 2);
+  assert.equal(completed.card, null);
+
+  await stop();
+  const dbFile = join(directory, 'db.json');
+  const db = JSON.parse(readFileSync(dbFile, 'utf8'));
+  const yesterday = Date.now() - DAY;
+  for (const card of db.decks[0].cards) {
+    card.firstReview = card.lastReview = yesterday;
+    card.due = yesterday + RELEARN;
+  }
+  writeFileSync(dbFile, JSON.stringify(db));
+  url = await start();
+  cookie = await login(url);
+  const planned = await get('/api/state', cookie);
+  assert.deepEqual(planned.settings, { newLimit: 0, reviewLimit: 1 });
+  assert.deepEqual([planned.due, planned.deferred], [1, 1]);
+  const first = await (await post('/api/review', cookie, { deckId, cardId: 'a', reps: 1, rating: 3 })).json();
+  assert.deepEqual([first.due, first.deferred, first.finished], [0, 1, 1]);
+  const deferred = await post('/api/review', cookie, { deckId, cardId: 'b', reps: 1, rating: 3, nextCardId: '' });
+  assert.equal(deferred.status, 200);
+  assert.equal((await deferred.json()).finished, 2);
 
   if (process.env.POLITICAL_FLASH_TEST_CSV) {
     const real = { name: '本机验收', csv: readFileSync(process.env.POLITICAL_FLASH_TEST_CSV, 'utf8') };
-    const cookie = await login(url);
     const checked = await (await post('/api/preview', cookie, real)).json();
     assert.deepEqual([checked.total, checked.add, checked.chapters, checked.skipped], [919, 907, 20, 12]);
     assert.equal((await (await post('/api/import', cookie, real)).json()).added, 907);

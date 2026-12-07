@@ -45,6 +45,17 @@ select, input:not([type=checkbox]) { width: 100%; min-height: 44px; padding: .5r
 #notice, #import-message { background: #e8f2e9; border-radius: 9px; margin-bottom: 1rem; padding: .65rem .85rem; line-height: 1.55; }
 #notice.error, #import-message.error { color: #8d3428; background: #fcebe6; }
 #overview-next, #done-next { margin-top: .85rem; }
+#deferred { margin-top: .85rem; }
+.plan-actions { display: flex; gap: .6rem; margin-top: .8rem; }
+.plan-actions button { flex: 1; }
+#limits-deck, #pick-scope { margin-bottom: .8rem; }
+.error-note { color: #8d3428; margin-top: .75rem; }
+#pick-order { display: grid; grid-template-columns: minmax(0, 1fr) minmax(5.5rem, .6fr) auto; align-items: end; gap: .5rem; margin-bottom: .7rem; }
+.pick-list { overflow-y: auto; max-height: min(45dvh, 380px); margin-top: .55rem; }
+.pick-row { display: flex; align-items: start; gap: .65rem; padding: .65rem .3rem; border-top: 1px solid var(--line); font-weight: 400; }
+.pick-row input { width: 1.05rem; height: 1.05rem; margin: .2rem 0 0; flex: none; }
+.pick-row small { display: block; color: var(--muted); overflow-wrap: anywhere; margin-bottom: .2rem; }
+.pick-front { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 .study-bar, .dialog-heading, .dialog-actions { display: flex; align-items: center; justify-content: space-between; gap: .7rem; margin-bottom: .8rem; }
 .study-card { padding: clamp(1.25rem, 5vw, 2.5rem); min-height: 250px; }
 .chapter-note { color: var(--muted); font-size: .9rem; margin-bottom: .9rem; }

@@ -6,7 +6,7 @@ import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseMarkji, selectImport } from './importer.mjs';
-import { DAY, review } from './srs.mjs';
+import { DAY, RELEARN, review } from './srs.mjs';
 
 const directory = process.env.POLITICAL_FLASH_DATA || fileURLToPath(new URL('./data/', import.meta.url));
 const dbPath = join(directory, 'db.json');
@@ -53,23 +53,41 @@ function save(next) {
   }
 }
 
-function stateFor(deckId, chapter, now = Date.now()) {
+function scopedCards(deck, chapter) {
+  return chapter ? deck.cards.filter(card => card.chapter === chapter) : deck.cards;
+}
+
+function stateFor(deckId, chapter, selectedId, now = Date.now()) {
   const decks = db.decks.map(deck => ({
     id: deck.id, name: deck.name, size: deck.cards.length,
   }));
   const deck = db.decks.find(item => item.id === deckId) ?? db.decks[0];
   if (!deck) return { decks };
   const chapters = [...new Set(deck.cards.map(card => card.chapter))];
-  const scoped = chapters.includes(chapter) ? deck.cards.filter(card => card.chapter === chapter) : deck.cards;
-  const due = scoped.filter(card => card.reps && card.due <= now).sort((a, b) => a.due - b.due);
+  const scoped = scopedCards(deck, chapters.includes(chapter) ? chapter : '');
+  const settings = { newLimit: 20, reviewLimit: null, ...deck.settings };
   const today = localDay(now);
-  const started = deck.cards.filter(card => card.firstReview && localDay(card.firstReview) === today).length;
-  const fresh = scoped.filter(card => !card.reps).slice(0, Math.max(0, 20 - started));
-  const finished = scoped.filter(card => card.lastReview && localDay(card.lastReview) === today).length;
+  const startedToday = card => !!card.reps && localDay(card.firstReview) === today;
+  const reviewedToday = card => !!card.reps && localDay(card.lastReview) === today;
+  const started = deck.cards.filter(startedToday).length;
+  const reviewed = deck.cards.filter(card => reviewedToday(card) && !startedToday(card)).length;
+  const due = scoped.filter(card => card.reps && card.due <= now).sort((a, b) => a.due - b.due);
+  let allowance = settings.reviewLimit === null ? Infinity : Math.max(0, settings.reviewLimit - reviewed);
+  const planned = due.filter(card => {
+    const retryToday = reviewedToday(card) && card.due - card.lastReview === RELEARN;
+    if (retryToday) return true;
+    if (!allowance) return false;
+    allowance--;
+    return true;
+  });
+  const fresh = scoped.filter(card => !card.reps).slice(0, Math.max(0, settings.newLimit - started));
+  const finished = scoped.filter(reviewedToday).length;
   const nextDue = scoped.reduce((next, card) => card.due > now && (!next || card.due < next) ? card.due : next, null);
   return {
-    decks, deckId: deck.id, chapters, due: due.length, fresh: fresh.length, finished, nextDue,
-    card: due[0] ?? fresh[0] ?? null,
+    decks, deckId: deck.id, chapters, settings, due: planned.length, deferred: due.length - planned.length,
+    fresh: fresh.length, finished, nextDue,
+    card: selectedId === undefined ? planned[0] ?? fresh[0] ?? null :
+      scoped.find(card => card.sourceId === selectedId) ?? null,
   };
 }
 
@@ -144,17 +162,32 @@ function importCards(body, commit) {
   return { added: selected.length, deckId: index >= 0 || selected.length ? deck.id : null };
 }
 
+function saveLimits(body) {
+  const deck = db.decks.find(item => item.id === body.deckId);
+  if (!deck) fail(404, '找不到这副牌组。');
+  const { newLimit, reviewLimit } = body;
+  const validLimit = value => Number.isSafeInteger(value) && value >= 0;
+  if (!validLimit(newLimit) || (reviewLimit !== null && !validLimit(reviewLimit))) {
+    fail(400, '每日数量须为非负整数。');
+  }
+  const nextDeck = { ...deck, settings: { newLimit, reviewLimit } };
+  save({ ...db, decks: db.decks.map(item => item === deck ? nextDeck : item) });
+  return stateFor(deck.id, body.chapter);
+}
+
 function saveReview(body) {
   if (![1, 2, 3].includes(body.rating)) fail(400, '请选择有效的评分。');
   const deck = db.decks.find(item => item.id === body.deckId);
   const card = deck?.cards.find(item => item.sourceId === body.cardId);
   if (!card) fail(404, '找不到这张卡。');
-  const state = stateFor(deck.id, body.chapter);
+  const selected = typeof body.nextCardId === 'string';
+  const now = Date.now();
+  const state = stateFor(deck.id, body.chapter, selected ? card.sourceId : undefined, now);
   if (card.reps !== body.reps || card !== state.card) fail(409, '学习进度已变化，已重新读取当前卡片。');
-  const updated = review(card, body.rating, Date.now());
+  const updated = review(card, body.rating, now);
   const nextDeck = { ...deck, cards: deck.cards.map(item => item === card ? updated : item) };
   save({ ...db, decks: db.decks.map(item => item === deck ? nextDeck : item) });
-  return stateFor(deck.id, body.chapter);
+  return stateFor(deck.id, body.chapter, selected ? body.nextCardId : undefined);
 }
 
 function matches(value) {
@@ -196,7 +229,17 @@ const server = createServer(async (request, response) => {
         return;
       }
       if (pathname === '/api/state') {
-        send(response, 200, stateFor(searchParams.get('deck'), searchParams.get('chapter')));
+        send(response, 200, stateFor(searchParams.get('deck'), searchParams.get('chapter'), searchParams.get('card') ?? undefined));
+        return;
+      }
+      if (pathname === '/api/cards') {
+        const deck = db.decks.find(item => item.id === searchParams.get('deck'));
+        if (!deck) fail(404, '找不到这副牌组。');
+        const now = Date.now();
+        send(response, 200, scopedCards(deck, searchParams.get('chapter')).map(card => ({
+          id: card.sourceId, front: card.front, chapter: card.chapter,
+          status: !card.reps ? 'new' : card.due <= now ? 'due' : 'scheduled',
+        })));
         return;
       }
     }
@@ -208,6 +251,10 @@ const server = createServer(async (request, response) => {
       }
       if (pathname === '/api/review') {
         send(response, 200, saveReview(await payload(request)));
+        return;
+      }
+      if (pathname === '/api/limits') {
+        send(response, 200, saveLimits(await payload(request)));
         return;
       }
     }

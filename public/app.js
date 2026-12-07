@@ -9,6 +9,10 @@ const fileInput = byId('import-file');
 const nameInput = byId('import-name');
 const confirmImport = byId('commit-import');
 const previewButton = byId('preview-button');
+const limitsDialog = byId('limits-dialog');
+const pickDialog = byId('pick-dialog');
+const pickFilter = byId('pick-filter');
+const pickList = byId('pick-list');
 const ratingButtons = [...document.querySelectorAll('[data-rating]')];
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' });
 const dueFormat = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -19,6 +23,9 @@ let busy = false;
 let turnTimer;
 let previewData;
 let importBusy = false;
+let manualQueue = null;
+let pickCards = [];
+const picked = new Set();
 
 function message(id, text, error = false) {
   const element = byId(id);
@@ -47,27 +54,33 @@ function render() {
   byId('plan').hidden = !state.decks.length;
   byId('today').textContent = dateFormat.format(new Date());
   deckSelect.disabled = chapterSelect.disabled = busy;
+  byId('open-limits').disabled = byId('open-pick').disabled = byId('back').disabled = busy;
   byId('due').textContent = state.due ?? 0;
   byId('fresh').textContent = state.fresh ?? 0;
   byId('finished').textContent = state.finished ?? 0;
   byId('start').disabled = busy || !state.card;
+  byId('deferred').hidden = !state.deferred;
+  byId('deferred').textContent = state.deferred ? `还有 ${state.deferred} 张到期卡未排入今日计划` : '';
   const nextText = state.nextDue ? `下次复习 ${dueFormat.format(state.nextDue)}` : '';
   byId('overview-next').hidden = !!state.card || !nextText;
   byId('overview-next').textContent = nextText;
-  if (state.nextDue && !state.card) {
-    turnTimer = setTimeout(() => refresh(), Math.max(500, Math.min(60000, state.nextDue - Date.now())));
+  if (state.settings && !manualQueue && !state.card && !busy) {
+    const midnight = new Date();
+    midnight.setHours(24, 0, 0, 0);
+    const nextCheck = Math.min(midnight.getTime(), state.nextDue ?? Infinity);
+    turnTimer = setTimeout(() => refresh(), Math.max(500, Math.min(60000, nextCheck - Date.now())));
   }
   if (!studying) return;
   const card = state.card;
-  byId('remaining').textContent = `剩余 ${state.due + state.fresh} 张`;
+  byId('remaining').textContent = `剩余 ${manualQueue?.length ?? state.due + state.fresh} 张`;
   byId('study-chapter').textContent = card?.chapter ?? '';
-  byId('front').textContent = card?.front ?? '当前章节暂无待背卡片';
+  byId('front').textContent = card?.front ?? (manualQueue ? '本轮选卡已背完' : '今日计划已完成');
   byId('answer-text').textContent = card?.back || '这张卡没有背面文字。';
   byId('answer').hidden = !card || !revealed;
   byId('reveal').hidden = !card || revealed;
   byId('reveal').disabled = busy;
   byId('ratings').hidden = !card || !revealed;
-  byId('done-next').hidden = !!card || !nextText;
+  byId('done-next').hidden = !!card || !!manualQueue || !nextText;
   byId('done-next').textContent = nextText;
   for (const button of ratingButtons) button.disabled = busy;
 }
@@ -85,6 +98,7 @@ function acceptState(next, chapter) {
 
 async function readState(deck, chapter) {
   const query = new URLSearchParams({ deck, chapter });
+  if (manualQueue) query.set('card', manualQueue[0] ?? '');
   acceptState(await api(`/api/state?${query}`), chapter);
 }
 
@@ -104,17 +118,18 @@ async function refresh(deck = deckSelect.value, chapter = chapterSelect.value) {
 
 deckSelect.addEventListener('change', () => refresh(deckSelect.value, ''));
 chapterSelect.addEventListener('change', () => refresh());
-byId('start').addEventListener('click', () => {
+function beginStudy() {
   studying = true;
   revealed = false;
   message('notice', '');
   render();
   byId('front').focus();
-});
+}
+byId('start').addEventListener('click', beginStudy);
 byId('back').addEventListener('click', () => {
   studying = false;
   revealed = false;
-  render();
+  manualQueue = null;
   refresh();
 });
 byId('reveal').addEventListener('click', () => {
@@ -134,7 +149,9 @@ for (const button of ratingButtons) {
       const next = await api('/api/review', {
         deckId: state.deckId, chapter, cardId: state.card.sourceId,
         reps: state.card.reps, rating: Number(button.dataset.rating),
+        nextCardId: manualQueue ? manualQueue[1] ?? '' : undefined,
       });
+      if (manualQueue) manualQueue.shift();
       acceptState(next, chapter);
       advanced = true;
       message('notice', '');
@@ -143,6 +160,7 @@ for (const button of ratingButtons) {
       if (error.status === 409) {
         try {
           await readState(state.deckId, chapter);
+          revealed = false;
           advanced = true;
         } catch (refreshError) {
           message('notice', refreshError.message, true);
@@ -158,6 +176,134 @@ for (const button of ratingButtons) {
     }
   });
 }
+
+byId('open-limits').addEventListener('click', () => {
+  byId('limits-deck').textContent = state.decks.find(deck => deck.id === state.deckId).name;
+  byId('new-limit').value = state.settings.newLimit;
+  byId('review-limit').value = state.settings.reviewLimit ?? '';
+  message('limits-error', '');
+  limitsDialog.showModal();
+});
+byId('close-limits').addEventListener('click', () => limitsDialog.close());
+limitsDialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+byId('limits-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (busy) return;
+  busy = true;
+  byId('close-limits').disabled = byId('save-limits').disabled = true;
+  const chapter = chapterSelect.value;
+  const reviewInput = byId('review-limit');
+  try {
+    const next = await api('/api/limits', {
+      deckId: state.deckId, chapter, newLimit: byId('new-limit').valueAsNumber,
+      reviewLimit: reviewInput.value === '' ? null : reviewInput.valueAsNumber,
+    });
+    acceptState(next, chapter);
+    limitsDialog.close();
+    message('notice', '已保存本牌组的学习设置。');
+  } catch (error) {
+    message('limits-error', error.message, true);
+  } finally {
+    busy = false;
+    byId('close-limits').disabled = byId('save-limits').disabled = false;
+    render();
+  }
+});
+
+function filteredCards() {
+  return pickFilter.value === 'all' ? pickCards : pickCards.filter(card => card.status === pickFilter.value);
+}
+
+function updatePickStatus() {
+  const available = filteredCards().length;
+  byId('pick-status').textContent = `当前筛选 ${available} 张 · 已选 ${picked.size} 张`;
+  byId('pick-first').disabled = !available || busy;
+  byId('pick-start').disabled = byId('pick-clear').disabled = !picked.size || busy;
+}
+
+function renderPickList() {
+  const fragment = document.createDocumentFragment();
+  for (const card of filteredCards()) {
+    const row = document.createElement('label');
+    row.className = 'pick-row';
+    const check = document.createElement('input');
+    check.type = 'checkbox';
+    check.value = card.id;
+    check.checked = picked.has(card.id);
+    const text = document.createElement('span');
+    const meta = document.createElement('small');
+    meta.textContent = card.chapter;
+    const front = document.createElement('span');
+    front.className = 'pick-front';
+    front.textContent = card.front;
+    text.append(meta, front);
+    row.append(check, text);
+    fragment.append(row);
+  }
+  pickList.replaceChildren(fragment);
+  updatePickStatus();
+}
+
+byId('open-pick').addEventListener('click', async () => {
+  if (busy) return;
+  busy = true;
+  picked.clear();
+  pickCards = [];
+  pickFilter.value = 'new';
+  renderPickList();
+  byId('pick-status').textContent = '正在读取卡片…';
+  byId('pick-scope').textContent = chapterSelect.value || '全部章节';
+  message('pick-error', '');
+  pickDialog.showModal();
+  const query = new URLSearchParams({ deck: state.deckId, chapter: chapterSelect.value });
+  try {
+    pickCards = await api(`/api/cards?${query}`);
+  } catch (error) {
+    message('pick-error', error.message, true);
+  } finally {
+    busy = false;
+    renderPickList();
+  }
+});
+byId('close-pick').addEventListener('click', () => { if (!busy) pickDialog.close(); });
+pickDialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+pickFilter.addEventListener('change', renderPickList);
+pickList.addEventListener('change', event => {
+  const { value, checked } = event.target;
+  if (checked) picked.add(value);
+  else picked.delete(value);
+  updatePickStatus();
+});
+byId('pick-order').addEventListener('submit', event => {
+  event.preventDefault();
+  if (busy) return;
+  picked.clear();
+  for (const card of filteredCards().slice(0, byId('pick-count').valueAsNumber)) picked.add(card.id);
+  renderPickList();
+  pickList.scrollTop = 0;
+});
+byId('pick-clear').addEventListener('click', () => {
+  picked.clear();
+  renderPickList();
+});
+byId('pick-start').addEventListener('click', async () => {
+  if (busy || !picked.size) return;
+  busy = true;
+  updatePickStatus();
+  manualQueue = pickCards.filter(card => picked.has(card.id)).map(card => card.id);
+  try {
+    await readState(state.deckId, chapterSelect.value);
+    pickDialog.close();
+    beginStudy();
+  } catch (error) {
+    manualQueue = null;
+    message('pick-error', error.message, true);
+  } finally {
+    busy = false;
+    updatePickStatus();
+    render();
+  }
+});
 
 function invalidatePreview() {
   previewData = null;
