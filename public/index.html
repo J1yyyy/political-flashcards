@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>政治闪记</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="top"><div class="top-inner">
+    <span class="logo" aria-hidden="true">记</span>
+    <span class="brand">政治闪记</span>
+    <button id="open-import" class="outline" type="button">＋ 导入牌组</button>
+  </div></header>
+  <main>
+    <p id="notice" role="status" hidden></p>
+    <section id="dashboard" hidden>
+      <div class="heading">
+        <h1>今日复习</h1>
+        <p id="today"></p>
+      </div>
+      <div class="panel empty" id="empty" hidden>
+        <h2>导入第一副牌组</h2>
+        <p>选择从墨墨记忆卡导出的 CSV 文件，预览后就可以开始背诵。</p>
+        <button id="empty-import" class="primary" type="button">选择导入</button>
+      </div>
+      <div id="plan" hidden>
+        <div class="selectors">
+          <label>牌组 <select id="deck"></select></label>
+          <label>章节 <select id="chapter"></select></label>
+        </div>
+        <div class="panel today-panel">
+          <dl class="stats">
+            <div><dt>待复习</dt><dd id="due">0</dd></div>
+            <div><dt>待新学</dt><dd id="fresh">0</dd></div>
+            <div><dt>今日已背</dt><dd id="finished">0</dd></div>
+          </dl>
+          <button id="start" class="primary wide" type="button">开始背诵</button>
+          <p id="overview-next" class="muted" hidden></p>
+        </div>
+      </div>
+    </section>
+    <section id="study" hidden>
+      <div class="study-bar">
+        <button id="back" class="outline" type="button">‹ 返回今日</button>
+        <span id="remaining" class="muted"></span>
+      </div>
+      <div class="panel study-card">
+        <p id="study-chapter" class="chapter-note"></p>
+        <h1 id="front" tabindex="-1"></h1>
+        <div id="answer" class="answer" hidden><h2>答案</h2><div id="answer-text"></div></div>
+        <p id="done-next" class="muted" hidden></p>
+      </div>
+      <div class="actions">
+        <button id="reveal" class="primary wide" type="button">显示答案</button>
+        <div id="ratings" class="ratings" hidden>
+          <button data-rating="1" type="button">忘记</button>
+          <button data-rating="2" type="button">模糊</button>
+          <button data-rating="3" type="button">认识</button>
+        </div>
+      </div>
+    </section>
+  </main>
+  <dialog id="import-dialog">
+    <form id="import-form">
+      <div class="dialog-heading"><h2>导入牌组</h2><button id="close-import" class="outline" type="button">关闭</button></div>
+      <label>牌组名称 <input id="import-name" required maxlength="120" placeholder="请输入牌组名称"></label>
+      <label>墨墨导出文件 <input id="import-file" type="file" accept=".csv,text/csv" required></label>
+      <fieldset>
+        <legend>一并导入</legend>
+        <label><input type="checkbox" id="instructions"> 使用说明章节</label>
+        <label><input type="checkbox" id="empty-back"> 空背面卡片</label>
+        <label><input type="checkbox" id="images"> 含图片占位的卡片</label>
+      </fieldset>
+      <p id="import-message" role="status" hidden></p>
+      <div id="preview" class="preview" hidden>
+        <p id="preview-count"></p><p id="preview-notes" class="muted"></p>
+        <div id="examples"></div>
+      </div>
+      <div class="dialog-actions">
+        <button class="outline" id="preview-button" type="submit">预览导入</button>
+        <button class="primary" id="commit-import" type="button" disabled>确认导入</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
