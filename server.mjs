@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseMarkji, selectImport } from './importer.mjs';
 import { DAY, RELEARN, review } from './srs.mjs';
+import { advanceQueue, dailyPlan, dayKey, gradeCard, nextItem, queueItem, roundQueue } from './study-queue.mjs';
 
 const directory = process.env.POLITICAL_FLASH_DATA || fileURLToPath(new URL('./data/', import.meta.url));
 const dbPath = join(directory, 'db.json');
@@ -64,7 +65,12 @@ function stateFor(deckId, chapter, selectedId, now = Date.now()) {
   const deck = db.decks.find(item => item.id === deckId) ?? db.decks[0];
   if (!deck) return { decks };
   const chapters = [...new Set(deck.cards.map(card => card.chapter))];
-  const scoped = scopedCards(deck, chapters.includes(chapter) ? chapter : '');
+  const scope = chapters.includes(chapter) ? chapter : '';
+  const scoped = scopedCards(deck, scope).filter(card => !card.suspended);
+  const plan = dailyPlan(deck, scope, now);
+  const activeRounds = roundsForDay(now).filter(round => round.deckId === deck.id && round.chapter === scope);
+  const resumable = Object.fromEntries(activeRounds.filter(round =>
+    roundQueue(round, deck, now, plan.remaining).length).map(round => [round.mode, round.id]));
   const settings = { newLimit: 20, reviewLimit: null, ...deck.settings };
   const today = localDay(now);
   const startedToday = card => !!card.reps && localDay(card.firstReview) === today;
@@ -86,6 +92,12 @@ function stateFor(deckId, chapter, selectedId, now = Date.now()) {
   return {
     decks, deckId: deck.id, chapters, settings, due: planned.length, deferred: due.length - planned.length,
     fresh: fresh.length, finished, nextDue,
+    overview: {
+      due: plan.due.length, yesterday: plan.recent.length, overdue: plan.late,
+      reviewTarget: plan.settings.reviewLimit ?? 60, reviewed: plan.reviewed,
+      available: plan.fresh.length, newLimit: plan.limit, newRemaining: plan.remaining,
+      learned: plan.learned, nextDue: plan.nextDue, resumable,
+    },
     card: selectedId === undefined ? planned[0] ?? fresh[0] ?? null :
       scoped.find(card => card.sourceId === selectedId) ?? null,
   };
@@ -165,7 +177,18 @@ function importCards(body, commit) {
 function saveLimits(body) {
   const deck = db.decks.find(item => item.id === body.deckId);
   if (!deck) fail(404, '找不到这副牌组。');
-  const { newLimit, reviewLimit } = body;
+  if (body.extraNewDelta !== undefined) {
+    const now = Date.now();
+    const today = dayKey(now);
+    const plan = dailyPlan(deck, '', now);
+    if (body.extraNewDelta !== 10 || plan.remaining || !plan.fresh.length) fail(400, '用完额度后才能临时加学。');
+    const count = deck.extraNew?.day === today ? deck.extraNew.count : 0;
+    const updated = { ...deck, extraNew: { day: today, count: count + 10 } };
+    save({ ...db, decks: db.decks.map(item => item === deck ? updated : item) });
+    return stateFor(deck.id, body.chapter);
+  }
+  const previous = { newLimit: 20, reviewLimit: null, ...deck.settings };
+  const { newLimit = previous.newLimit, reviewLimit = previous.reviewLimit } = body;
   const validLimit = value => Number.isSafeInteger(value) && value >= 0;
   if (!validLimit(newLimit) || (reviewLimit !== null && !validLimit(reviewLimit))) {
     fail(400, '每日数量须为非负整数。');
@@ -176,10 +199,11 @@ function saveLimits(body) {
 }
 
 function saveReview(body) {
+  if (body.roundId !== undefined) return gradeRound(body);
   if (![1, 2, 3].includes(body.rating)) fail(400, '请选择有效的评分。');
   const deck = db.decks.find(item => item.id === body.deckId);
   const card = deck?.cards.find(item => item.sourceId === body.cardId);
-  if (!card) fail(404, '找不到这张卡。');
+  if (!card || card.suspended) fail(404, '找不到这张卡。');
   const selected = typeof body.nextCardId === 'string';
   const now = Date.now();
   const state = stateFor(deck.id, body.chapter, selected ? card.sourceId : undefined, now);
@@ -188,6 +212,93 @@ function saveReview(body) {
   const nextDeck = { ...deck, cards: deck.cards.map(item => item === card ? updated : item) };
   save({ ...db, decks: db.decks.map(item => item === deck ? nextDeck : item) });
   return stateFor(deck.id, body.chapter, selected ? body.nextCardId : undefined);
+}
+
+function roundsForDay(now) {
+  return (db.studyRounds ?? []).filter(round => round.day === dayKey(now));
+}
+
+function roundState(round, now, action, forgetCount) {
+  const deck = db.decks.find(item => item.id === round.deckId);
+  const plan = dailyPlan(deck, round.chapter, now);
+  const queue = roundQueue(round, deck, now, plan.remaining);
+  const item = nextItem(queue, now);
+  const card = item ? deck.cards.find(entry => entry.sourceId === item.id) : null;
+  return {
+    id: round.id, deckId: deck.id, chapter: round.chapter, mode: round.mode, version: round.version,
+    firstPass: round.firstPass, total: round.total, kind: item?.kind, card,
+    pending: queue.filter(entry => entry.kind !== 'normal').length,
+    waitingUntil: item || !queue.length ? null : Math.min(...queue.map(entry => entry.readyAt)),
+    previews: card ? [1, 2, 3].map(rating => {
+      const result = gradeCard(card, rating, item.kind, now);
+      if (result.action === 'confirmed') return '巩固确认';
+      if (result.action === 'tomorrow') return '明天';
+      if (result.action === 'relearn') return '本轮重学';
+      return `${Math.round((result.card.due - now) / DAY)} 天`;
+    }) : [],
+    action, forgetCount,
+  };
+}
+
+function startRound(body) {
+  const deck = db.decks.find(item => item.id === body.deckId);
+  if (!deck) fail(404, '找不到这副牌组。');
+  const { mode } = body;
+  if (!['learn', 'review', 'yesterday', 'manual'].includes(mode)) fail(400, '学习模式无效。');
+  const chapter = body.chapter || '';
+  if (chapter && !deck.cards.some(card => card.chapter === chapter)) fail(400, '章节无效。');
+  const now = Date.now();
+  const rounds = roundsForDay(now);
+  const previous = rounds.find(round => round.deckId === deck.id && round.chapter === chapter && round.mode === mode);
+  if (previous && !body.ids) {
+    const view = roundState(previous, now);
+    if (view.card || view.waitingUntil) return view;
+  }
+  const plan = dailyPlan(deck, chapter, now);
+  let cards;
+  if (mode === 'manual') {
+    if (!Array.isArray(body.ids) || !body.ids.every(id => typeof id === 'string')) fail(400, '请先选择卡片。');
+    const chosen = new Set(body.ids);
+    cards = scopedCards(deck, chapter).filter(card => !card.suspended && chosen.has(card.sourceId));
+  } else {
+    cards = mode === 'learn' ? plan.fresh.slice(0, plan.remaining) : mode === 'yesterday' ? plan.recent : plan.due;
+  }
+  const repeat = mode === 'manual' && previous ? roundQueue(previous, deck, now, plan.remaining)
+    .filter(item => item.kind !== 'normal') : [];
+  const continuing = new Set(repeat.map(item => item.id));
+  const queue = [...cards.filter(card => !continuing.has(card.sourceId)).map(queueItem), ...repeat];
+  const round = {
+    id: randomUUID(), day: dayKey(now), deckId: deck.id, chapter, mode, version: 0,
+    queue, total: queue.length - repeat.length, firstPass: 0,
+  };
+  const view = roundState(round, now);
+  if (!view.card && !view.waitingUntil) fail(409, '当前没有可背的卡片。');
+  save({ ...db, studyRounds: [...rounds.filter(item => item !== previous), round] });
+  return view;
+}
+
+function gradeRound(body) {
+  if (![1, 2, 3, 'known'].includes(body.rating)) fail(400, '请选择有效的评分。');
+  const now = Date.now();
+  const rounds = roundsForDay(now);
+  const round = rounds.find(item => item.id === body.roundId);
+  if (!round) fail(404, '本轮学习已结束，请返回首页。');
+  const deck = db.decks.find(item => item.id === round.deckId);
+  const queue = roundQueue(round, deck, now, dailyPlan(deck, round.chapter, now).remaining);
+  const current = nextItem(queue, now);
+  if (!current || body.version !== round.version || body.cardId !== current.id || body.reps !== current.reps) {
+    fail(409, '学习进度已更新，正在重新读取。');
+  }
+  const card = deck.cards.find(item => item.sourceId === current.id);
+  const outcome = gradeCard(card, body.rating, current.kind, now);
+  const updated = {
+    ...round, version: round.version + 1, queue: advanceQueue(queue, current, outcome),
+    firstPass: round.firstPass + Number(current.kind === 'normal'),
+  };
+  const nextDeck = { ...deck, cards: deck.cards.map(item => item === card ? outcome.card : item) };
+  save({ ...db, decks: db.decks.map(item => item === deck ? nextDeck : item),
+    studyRounds: rounds.map(item => item === round ? updated : item) });
+  return roundState(updated, now, outcome.action, outcome.card.forgetCount);
 }
 
 function matches(value) {
@@ -228,15 +339,22 @@ const server = createServer(async (request, response) => {
         send(response, 200, readFileSync(new URL(`./public/${file}`, import.meta.url)), mime);
         return;
       }
-      if (pathname === '/api/state') {
+      if (pathname === '/api/state' || pathname === '/api/overview') {
         send(response, 200, stateFor(searchParams.get('deck'), searchParams.get('chapter'), searchParams.get('card') ?? undefined));
+        return;
+      }
+      if (pathname === '/api/round') {
+        const now = Date.now();
+        const round = roundsForDay(now).find(item => item.id === searchParams.get('id'));
+        if (!round) fail(404, '本轮学习已结束，请返回首页。');
+        send(response, 200, roundState(round, now));
         return;
       }
       if (pathname === '/api/cards') {
         const deck = db.decks.find(item => item.id === searchParams.get('deck'));
         if (!deck) fail(404, '找不到这副牌组。');
         const now = Date.now();
-        send(response, 200, scopedCards(deck, searchParams.get('chapter')).map(card => ({
+        send(response, 200, scopedCards(deck, searchParams.get('chapter')).filter(card => !card.suspended).map(card => ({
           id: card.sourceId, front: card.front, chapter: card.chapter,
           status: !card.reps ? 'new' : card.due <= now ? 'due' : 'scheduled',
         })));
@@ -251,6 +369,10 @@ const server = createServer(async (request, response) => {
       }
       if (pathname === '/api/review') {
         send(response, 200, saveReview(await payload(request)));
+        return;
+      }
+      if (pathname === '/api/round') {
+        send(response, 200, startRound(await payload(request)));
         return;
       }
       if (pathname === '/api/limits') {

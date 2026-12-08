@@ -9,7 +9,6 @@ const fileInput = byId('import-file');
 const nameInput = byId('import-name');
 const confirmImport = byId('commit-import');
 const previewButton = byId('preview-button');
-const limitsDialog = byId('limits-dialog');
 const pickDialog = byId('pick-dialog');
 const pickFilter = byId('pick-filter');
 const pickList = byId('pick-list');
@@ -17,13 +16,12 @@ const ratingButtons = [...document.querySelectorAll('[data-rating]')];
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' });
 const dueFormat = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 let state = { decks: [] };
-let studying = false;
+let activeRound = null;
 let revealed = false;
 let busy = false;
 let turnTimer;
 let previewData;
 let importBusy = false;
-let manualQueue = null;
 let pickCards = [];
 const picked = new Set();
 
@@ -47,59 +45,95 @@ async function api(path, body) {
 
 function render() {
   clearTimeout(turnTimer);
-  byId('dashboard').hidden = studying;
-  byId('study').hidden = !studying;
-  byId('open-import').hidden = studying;
+  byId('dashboard').hidden = !!activeRound;
+  byId('study').hidden = !activeRound;
+  byId('open-import').hidden = !!activeRound;
   byId('empty').hidden = state.decks.length > 0;
   byId('plan').hidden = !state.decks.length;
   byId('today').textContent = dateFormat.format(new Date());
   deckSelect.disabled = chapterSelect.disabled = busy;
-  byId('open-limits').disabled = byId('open-pick').disabled = byId('back').disabled = busy;
-  byId('due').textContent = state.due ?? 0;
-  byId('fresh').textContent = state.fresh ?? 0;
-  byId('finished').textContent = state.finished ?? 0;
-  byId('start').disabled = busy || !state.card;
-  byId('deferred').hidden = !state.deferred;
-  byId('deferred').textContent = state.deferred ? `还有 ${state.deferred} 张到期卡未排入今日计划` : '';
-  const nextText = state.nextDue ? `下次复习 ${dueFormat.format(state.nextDue)}` : '';
-  byId('overview-next').hidden = !!state.card || !nextText;
-  byId('overview-next').textContent = nextText;
-  if (state.settings && !manualQueue && !state.card && !busy) {
+  byId('open-pick').disabled = byId('back').disabled = busy;
+  const overview = state.overview;
+  if (overview && !activeRound) {
+    const { due, yesterday, overdue, reviewed, learned, reviewTarget, newLimit,
+      newRemaining, available, resumable } = overview;
+    byId('review-summary').textContent = `${due} 张已到期 · 今日已复习 ${reviewed}/${reviewTarget} 张`;
+    byId('learn-summary').textContent = `${available} 张未学 · 今日已完成 ${learned}/${newLimit} 张`;
+    byId('overdue').hidden = !overdue;
+    byId('overdue').textContent = `最早的卡片已逾期 ${overdue} 天`;
+    byId('overdue').classList.toggle('severe', overdue > 7);
+    byId('review-progress').max = Math.max(1, reviewTarget);
+    byId('review-progress').value = reviewed;
+    byId('learn-progress').max = Math.max(1, newLimit);
+    byId('learn-progress').value = learned;
+    byId('start-review').disabled = busy || (!due && !resumable.review);
+    byId('start-learn').disabled = busy || ((!available || !newRemaining) && !resumable.learn);
+    byId('start-yesterday').disabled = busy || (!yesterday && !resumable.yesterday);
+    byId('start-review').textContent = resumable.review ? '继续复习' : '开始复习';
+    byId('start-learn').textContent = resumable.learn ? '继续新学' : '开始新学';
+    byId('start-yesterday').textContent = resumable.yesterday ? '继续复习昨天' : `只复习昨天（${yesterday} 张）`;
+    byId('resume-manual').hidden = !resumable.manual;
+    byId('resume-manual').disabled = busy;
+    byId('extra-new').hidden = !!newRemaining || !available;
+    byId('extra-new').disabled = busy;
+    byId('learn-note').textContent = `今日还可开始 ${newRemaining} 张新卡，各章节共用额度。`;
+    byId('new-limit').disabled = byId('review-limit').disabled = busy;
+  }
+  if (!busy && (activeRound?.waitingUntil || (!activeRound && overview))) {
     const midnight = new Date();
     midnight.setHours(24, 0, 0, 0);
-    const nextCheck = Math.min(midnight.getTime(), state.nextDue ?? Infinity);
+    const nextCheck = Math.min(midnight.getTime(), activeRound?.waitingUntil ?? overview?.nextDue ?? Infinity);
     turnTimer = setTimeout(() => refresh(), Math.max(500, Math.min(60000, nextCheck - Date.now())));
   }
-  if (!studying) return;
-  const card = state.card;
-  byId('remaining').textContent = `剩余 ${manualQueue?.length ?? state.due + state.fresh} 张`;
+  if (!activeRound) return;
+  const { mode, card, firstPass, total, pending, kind, previews, waitingUntil } = activeRound;
+  const label = { learn: '新学', review: '复习', yesterday: '复习昨天', manual: '选卡' }[mode];
+  byId('remaining').textContent = `${label} ${firstPass}/${total} · 待重学或巩固 ${pending} 张`;
   byId('study-chapter').textContent = card?.chapter ?? '';
-  byId('front').textContent = card?.front ?? (manualQueue ? '本轮选卡已背完' : '今日计划已完成');
+  byId('study-kind').hidden = !card || kind === 'normal';
+  byId('study-kind').textContent = kind === 'fuzzy_repeat' ? '复现巩固' : '忘记重学';
+  byId('front').textContent = card?.front ?? (waitingUntil ? '还有卡片待重学' : '本轮已完成');
   byId('answer-text').textContent = card?.back || '这张卡没有背面文字。';
   byId('answer').hidden = !card || !revealed;
   byId('reveal').hidden = !card || revealed;
   byId('reveal').disabled = busy;
   byId('ratings').hidden = !card || !revealed;
-  byId('done-next').hidden = !!card || !!manualQueue || !nextText;
-  byId('done-next').textContent = nextText;
-  for (const button of ratingButtons) button.disabled = busy;
+  byId('known').hidden = !card || !revealed;
+  byId('done-next').hidden = !waitingUntil;
+  byId('done-next').textContent = waitingUntil ? `${dueFormat.format(waitingUntil)} 后可以继续，页面会自动更新。` : '';
+  for (const button of ratingButtons) {
+    button.disabled = busy;
+    const small = button.querySelector('small');
+    if (small) small.textContent = previews[Number(button.dataset.rating) - 1] ?? '';
+  }
 }
 
 function acceptState(next, chapter) {
-  const sameCard = state.deckId === next.deckId && state.card?.sourceId === next.card?.sourceId &&
-    state.card?.reps === next.card?.reps;
-  if (!sameCard) revealed = false;
   state = next;
   deckSelect.replaceChildren(...next.decks.map(deck => new Option(`${deck.name} · ${deck.size} 张`, deck.id)));
   deckSelect.value = next.deckId ?? '';
   chapterSelect.replaceChildren(new Option('全部章节', ''), ...(next.chapters ?? []).map(item => new Option(item, item)));
   chapterSelect.value = next.chapters?.includes(chapter) ? chapter : '';
+  if (next.overview) {
+    byId('new-limit').value = next.settings.newLimit;
+    byId('review-limit').value = next.overview.reviewTarget;
+  }
 }
 
 async function readState(deck, chapter) {
   const query = new URLSearchParams({ deck, chapter });
-  if (manualQueue) query.set('card', manualQueue[0] ?? '');
-  acceptState(await api(`/api/state?${query}`), chapter);
+  acceptState(await api(`/api/overview?${query}`), chapter);
+}
+
+function acceptRound(next) {
+  if (activeRound?.version !== next.version || activeRound?.card?.sourceId !== next.card?.sourceId) revealed = false;
+  activeRound = next;
+  if (next.card || next.waitingUntil) sessionStorage.setItem('study-round', next.id);
+  else sessionStorage.removeItem('study-round');
+}
+
+async function readRound(id) {
+  acceptRound(await api(`/api/round?${new URLSearchParams({ id })}`));
 }
 
 async function refresh(deck = deckSelect.value, chapter = chapterSelect.value) {
@@ -107,8 +141,14 @@ async function refresh(deck = deckSelect.value, chapter = chapterSelect.value) {
   busy = true;
   render();
   try {
-    await readState(deck, chapter);
+    if (activeRound) await readRound(activeRound.id);
+    else await readState(deck, chapter);
   } catch (error) {
+    if (activeRound && error.status === 404) {
+      activeRound = null;
+      sessionStorage.removeItem('study-round');
+      await readState(deck, chapter).catch(() => {});
+    }
     message('notice', error.message || '连接失败，请刷新页面重试。', true);
   } finally {
     busy = false;
@@ -118,19 +158,32 @@ async function refresh(deck = deckSelect.value, chapter = chapterSelect.value) {
 
 deckSelect.addEventListener('change', () => refresh(deckSelect.value, ''));
 chapterSelect.addEventListener('change', () => refresh());
-function beginStudy() {
-  studying = true;
+async function beginStudy(mode, ids) {
+  const next = await api('/api/round', { mode, ids, deckId: state.deckId, chapter: chapterSelect.value });
   revealed = false;
+  acceptRound(next);
   message('notice', '');
   render();
   byId('front').focus();
 }
-byId('start').addEventListener('click', beginStudy);
+for (const [id, mode] of [['start-review', 'review'], ['start-yesterday', 'yesterday'],
+  ['start-learn', 'learn'], ['resume-manual', 'manual']]) {
+  byId(id).addEventListener('click', async () => {
+    if (busy) return;
+    busy = true;
+    render();
+    try { await beginStudy(mode); }
+    catch (error) { message('notice', error.message, true); }
+    finally { busy = false; render(); }
+  });
+}
 byId('back').addEventListener('click', () => {
-  studying = false;
+  const { deckId, chapter } = activeRound;
+  activeRound = null;
   revealed = false;
-  manualQueue = null;
-  refresh();
+  sessionStorage.removeItem('study-round');
+  message('notice', '');
+  refresh(deckId, chapter);
 });
 byId('reveal').addEventListener('click', () => {
   revealed = true;
@@ -140,26 +193,30 @@ byId('reveal').addEventListener('click', () => {
 
 for (const button of ratingButtons) {
   button.addEventListener('click', async () => {
-    if (busy || !revealed || !state.card) return;
+    if (busy || !revealed || !activeRound?.card) return;
+    const rating = button.dataset.rating === 'known' ? 'known' : Number(button.dataset.rating);
+    if (rating === 'known' && !confirm('标为熟知后，这张卡会移出学习队列。继续吗？')) return;
     busy = true;
     render();
-    const chapter = chapterSelect.value;
     let advanced = false;
     try {
       const next = await api('/api/review', {
-        deckId: state.deckId, chapter, cardId: state.card.sourceId,
-        reps: state.card.reps, rating: Number(button.dataset.rating),
-        nextCardId: manualQueue ? manualQueue[1] ?? '' : undefined,
+        roundId: activeRound.id, version: activeRound.version, cardId: activeRound.card.sourceId,
+        reps: activeRound.card.reps, rating,
       });
-      if (manualQueue) manualQueue.shift();
-      acceptState(next, chapter);
+      acceptRound(next);
       advanced = true;
-      message('notice', '');
+      message('notice', {
+        fuzzy_repeat: '已加到本轮末尾，再考一次。',
+        relearn: `稍后重学（今日第 ${next.forgetCount}/2 次）。`,
+        tomorrow: '这张卡已安排到明天重学。',
+        known: '已标为熟知。',
+      }[next.action] ?? '');
     } catch (error) {
       message('notice', error.message, true);
       if (error.status === 409) {
         try {
-          await readState(state.deckId, chapter);
+          await readRound(activeRound.id);
           revealed = false;
           advanced = true;
         } catch (refreshError) {
@@ -169,7 +226,7 @@ for (const button of ratingButtons) {
     } finally {
       busy = false;
       render();
-      if (advanced && studying) {
+      if (advanced && activeRound) {
         window.scrollTo(0, 0);
         byId('front').focus({ preventScroll: true });
       }
@@ -177,38 +234,35 @@ for (const button of ratingButtons) {
   });
 }
 
-byId('open-limits').addEventListener('click', () => {
-  byId('limits-deck').textContent = state.decks.find(deck => deck.id === state.deckId).name;
-  byId('new-limit').value = state.settings.newLimit;
-  byId('review-limit').value = state.settings.reviewLimit ?? '';
-  message('limits-error', '');
-  limitsDialog.showModal();
-});
-byId('close-limits').addEventListener('click', () => limitsDialog.close());
-limitsDialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
-byId('limits-form').addEventListener('submit', async event => {
-  event.preventDefault();
+async function updateLimits(values) {
   if (busy) return;
   busy = true;
-  byId('close-limits').disabled = byId('save-limits').disabled = true;
+  render();
   const chapter = chapterSelect.value;
-  const reviewInput = byId('review-limit');
   try {
-    const next = await api('/api/limits', {
-      deckId: state.deckId, chapter, newLimit: byId('new-limit').valueAsNumber,
-      reviewLimit: reviewInput.value === '' ? null : reviewInput.valueAsNumber,
-    });
-    acceptState(next, chapter);
-    limitsDialog.close();
-    message('notice', '已保存本牌组的学习设置。');
+    acceptState(await api('/api/limits', { deckId: state.deckId, chapter, ...values }), chapter);
+    message('notice', values.extraNewDelta ? '今天已增加 10 张新学额度。' : '学习设置已保存。');
   } catch (error) {
-    message('limits-error', error.message, true);
+    acceptState(state, chapter);
+    message('notice', error.message, true);
   } finally {
     busy = false;
-    byId('close-limits').disabled = byId('save-limits').disabled = false;
     render();
   }
-});
+}
+for (const [id, key] of [['new-limit', 'newLimit'], ['review-limit', 'reviewLimit']]) {
+  const input = byId(id);
+  input.addEventListener('keydown', event => { if (event.key === 'Enter') input.blur(); });
+  input.addEventListener('change', () => {
+    if (!Number.isSafeInteger(input.valueAsNumber) || !input.reportValidity()) {
+      acceptState(state, chapterSelect.value);
+      message('notice', '每日数量须为非负整数。', true);
+      return;
+    }
+    updateLimits({ [key]: input.valueAsNumber });
+  });
+}
+byId('extra-new').addEventListener('click', () => updateLimits({ extraNewDelta: 10 }));
 
 function filteredCards() {
   return pickFilter.value === 'all' ? pickCards : pickCards.filter(card => card.status === pickFilter.value);
@@ -290,13 +344,12 @@ byId('pick-start').addEventListener('click', async () => {
   if (busy || !picked.size) return;
   busy = true;
   updatePickStatus();
-  manualQueue = pickCards.filter(card => picked.has(card.id)).map(card => card.id);
+  const ids = pickCards.filter(card => picked.has(card.id)).map(card => card.id);
   try {
-    await readState(state.deckId, chapterSelect.value);
+    await beginStudy('manual', ids);
     pickDialog.close();
-    beginStudy();
+    byId('front').focus();
   } catch (error) {
-    manualQueue = null;
     message('pick-error', error.message, true);
   } finally {
     busy = false;
@@ -399,4 +452,11 @@ confirmImport.addEventListener('click', async () => {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refresh();
 });
-refresh();
+async function initialize() {
+  await refresh();
+  const previous = sessionStorage.getItem('study-round');
+  if (!previous) return;
+  try { await readRound(previous); render(); }
+  catch { sessionStorage.removeItem('study-round'); }
+}
+initialize();

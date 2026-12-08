@@ -17,7 +17,7 @@
     <p id="notice" role="status" hidden></p>
     <section id="dashboard" hidden>
       <div class="heading">
-        <h1>今日复习</h1>
+        <h1>今日学习</h1>
         <p id="today"></p>
       </div>
       <div class="panel empty" id="empty" hidden>
@@ -30,19 +30,30 @@
           <label>牌组 <select id="deck"></select></label>
           <label>章节 <select id="chapter"></select></label>
         </div>
-        <div class="panel today-panel">
-          <dl class="stats">
-            <div><dt>待复习</dt><dd id="due">0</dd></div>
-            <div><dt>待新学</dt><dd id="fresh">0</dd></div>
-            <div><dt>今日已背</dt><dd id="finished">0</dd></div>
-          </dl>
-          <button id="start" class="primary wide" type="button">开始背诵</button>
-          <p id="deferred" class="muted" hidden></p>
-          <p id="overview-next" class="muted" hidden></p>
+        <div class="module-grid">
+          <section class="panel today-panel review-panel">
+            <h2>复习</h2>
+            <p id="review-summary" class="muted"></p>
+            <p id="overdue" class="muted" hidden></p>
+            <progress id="review-progress" aria-label="今日复习进度"></progress>
+            <label>每日复习目标 <input id="review-limit" type="number" min="0" step="1" inputmode="numeric"></label>
+            <p class="muted module-help">达到目标后仍可继续复习。</p>
+            <button id="start-review" class="primary wide" type="button">开始复习</button>
+            <button id="start-yesterday" class="outline wide" type="button">只复习昨天</button>
+          </section>
+          <section class="panel today-panel">
+            <h2>新学</h2>
+            <p id="learn-summary" class="muted"></p>
+            <progress id="learn-progress" aria-label="今日新学进度"></progress>
+            <label>每日新学上限 <input id="new-limit" type="number" min="0" step="1" inputmode="numeric"></label>
+            <p id="learn-note" class="muted module-help"></p>
+            <button id="start-learn" class="primary wide" type="button">开始新学</button>
+            <button id="extra-new" class="outline wide" type="button" hidden>临时加学 +10</button>
+          </section>
         </div>
         <div class="plan-actions">
           <button id="open-pick" class="outline" type="button">选卡背诵</button>
-          <button id="open-limits" class="outline" type="button">学习设置</button>
+          <button id="resume-manual" class="outline" type="button" hidden>继续上次选卡</button>
         </div>
       </div>
     </section>
@@ -53,6 +64,7 @@
       </div>
       <div class="panel study-card">
         <p id="study-chapter" class="chapter-note"></p>
+        <p id="study-kind" class="chapter-note" hidden></p>
         <h1 id="front" tabindex="-1"></h1>
         <div id="answer" class="answer" hidden><h2>答案</h2><div id="answer-text"></div></div>
         <p id="done-next" class="muted" hidden></p>
@@ -60,26 +72,14 @@
       <div class="actions">
         <button id="reveal" class="primary wide" type="button">显示答案</button>
         <div id="ratings" class="ratings" hidden>
-          <button data-rating="1" type="button">忘记</button>
-          <button data-rating="2" type="button">模糊</button>
-          <button data-rating="3" type="button">认识</button>
+          <button data-rating="1" type="button">忘记<small></small></button>
+          <button data-rating="2" type="button">模糊<small></small></button>
+          <button data-rating="3" type="button">认识<small></small></button>
         </div>
+        <button id="known" class="outline" data-rating="known" type="button" hidden>标为熟知</button>
       </div>
     </section>
   </main>
-  <dialog id="limits-dialog" aria-labelledby="limits-heading">
-    <form id="limits-form">
-      <div class="dialog-heading"><h2 id="limits-heading">学习设置</h2><button id="close-limits" class="outline" type="button">关闭</button></div>
-      <p id="limits-deck" class="muted"></p>
-      <div class="selectors">
-        <label>每日新学上限 <input id="new-limit" type="number" min="0" step="1" inputmode="numeric" required></label>
-        <label>每日复习上限 <input id="review-limit" type="number" min="0" step="1" inputmode="numeric" placeholder="留空不限"></label>
-      </div>
-      <p class="muted">本牌组各章节共用额度。填 0 暂停对应的今日计划。</p>
-      <p id="limits-error" role="alert" class="error-note" hidden></p>
-      <div class="dialog-actions"><button id="save-limits" class="primary" type="submit">保存设置</button></div>
-    </form>
-  </dialog>
   <dialog id="pick-dialog" aria-labelledby="pick-heading">
     <div class="dialog-heading"><h2 id="pick-heading">选卡背诵</h2><button id="close-pick" class="outline" type="button">关闭</button></div>
     <p id="pick-scope" class="muted"></p>

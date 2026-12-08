@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { parseMarkji } from './importer.mjs';
 import { DAY, RELEARN, review } from './srs.mjs';
+import { advanceQueue, dailyPlan, dayKey, dayStart, gradeCard, nextItem, queueItem } from './study-queue.mjs';
 
 const sample = '\uFEFF章节,正面,背面,卡片ID\r\n' +
   '第一章,"示例 ""一"",问","第一行\r\n\r\n第三行",a\r\n' +
@@ -39,6 +40,61 @@ test('FSRS-5 memory updates use the short-term and long-term models', () => {
   const hard = review(good, 2, good.due);
   assert.ok(hard.stability < review(good, 3, good.due).stability);
   assert.ok(hard.difficulty > good.difficulty);
+  const difficult = { ...good, difficulty: 10 };
+  for (const rating of [2, 3]) assert.ok(review(difficult, rating, good.due).stability > difficult.stability);
+});
+
+test('today plans keep new, due and yesterday card pools independent', () => {
+  const now = new Date(2026, 11, 8, 12).getTime();
+  const previous = dayStart(now, -1);
+  const card = (sourceId, due, lastReview = previous, stability = 2) =>
+    ({ sourceId, due, reps: 1, firstReview: previous, lastReview, stability });
+  const cards = [
+    card('today', now), card('two', now - DAY), card('five', now - 5 * DAY, now - 6 * DAY),
+    card('early', now + DAY, previous, 1), { sourceId: 'new', reps: 0 },
+    card('later', now + 60_000, now - DAY * 3),
+  ];
+  const deck = { cards, settings: { newLimit: 1, reviewLimit: 1 }, extraNew: { day: dayKey(now), count: 10 } };
+  const plan = dailyPlan(deck, '', now);
+  assert.deepEqual(plan.due.map(item => item.sourceId), ['five', 'two', 'today']);
+  assert.deepEqual(plan.recent.map(item => item.sourceId), ['early', 'today', 'two']);
+  assert.equal(plan.limit, 11);
+  assert.equal(dailyPlan(deck, '', dayStart(now, 1)).limit, 1);
+  assert.equal(dailyPlan({ ...deck, settings: { newLimit: 0 } }, '', dayStart(now, 1)).remaining, 0);
+});
+
+test('forgotten cards wait for three other cards or the short-queue timeout', () => {
+  const now = new Date(2026, 11, 8, 12).getTime();
+  const first = { sourceId: 'a', reps: 0 };
+  const forgotten = gradeCard(first, 1, 'normal', now);
+  let queue = ['a', 'b', 'c', 'd', 'e'].map(sourceId => queueItem({ sourceId, reps: 0 }));
+  queue = advanceQueue(queue, queue[0], forgotten);
+  for (const id of ['b', 'c', 'd']) {
+    const item = nextItem(queue, now);
+    assert.equal(item.id, id);
+    queue = advanceQueue(queue, item, { action: 'done' });
+  }
+  assert.deepEqual([nextItem(queue, now).id, nextItem(queue, now).kind], ['a', 'relearn']);
+  const onlyItem = queueItem(first);
+  const short = advanceQueue([onlyItem], onlyItem, forgotten);
+  assert.equal(nextItem(short, now), undefined);
+  assert.equal(nextItem(short, now + RELEARN).id, 'a');
+  const second = gradeCard(forgotten.card, 1, 'relearn', now + 1);
+  const third = gradeCard(second.card, 1, 'relearn', now + 2);
+  assert.equal(second.action, 'relearn');
+  assert.equal(third.action, 'tomorrow');
+  assert.equal(third.card.due, dayStart(now, 1));
+  assert.equal(gradeCard(third.card, 1, 'normal', third.card.due).card.forgetCount, 1);
+});
+
+test('fuzzy confirmation makes no second card or interval update', () => {
+  const now = Date.now();
+  const hard = gradeCard({ sourceId: 'a', reps: 0 }, 2, 'normal', now);
+  assert.equal(hard.action, 'fuzzy_repeat');
+  const confirmed = gradeCard(hard.card, 3, 'fuzzy_repeat', now + 1);
+  assert.equal(confirmed.card, hard.card);
+  assert.equal(gradeCard(hard.card, 2, 'normal', now + 1).action, 'done');
+  assert.equal(gradeCard(hard.card, 1, 'fuzzy_repeat', now + 1).action, 'relearn');
 });
 
 test('real HTTP service imports, rejects stale reviews and persists progress across sessions', async t => {
@@ -113,6 +169,7 @@ test('real HTTP service imports, rejects stale reviews and persists progress acr
   const reopened = await get('/api/state', cookie);
   assert.equal(reopened.finished, 1);
   assert.deepEqual(reopened.settings, { newLimit: 20, reviewLimit: null });
+  assert.deepEqual(JSON.parse(readFileSync(join(directory, 'db.json'), 'utf8')), stored);
 
   const deckId = imported.deckId;
   const listed = await get('/api/cards?deck=' + deckId, cookie);
@@ -152,6 +209,46 @@ test('real HTTP service imports, rejects stale reviews and persists progress acr
   const deferred = await post('/api/review', cookie, { deckId, cardId: 'b', reps: 1, rating: 3, nextCardId: '' });
   assert.equal(deferred.status, 200);
   assert.equal((await deferred.json()).finished, 2);
+
+  const bigCsv = '章节,正面,背面,卡片ID\n' + Array.from({ length: 100 }, (_, index) =>
+    `一,题${index},答${index},n${index}`).join('\n');
+  const bigDeck = await (await post('/api/import', cookie, { name: '顺选验收', csv: bigCsv })).json();
+  const studyDeck = bigDeck.deckId;
+  const openRound = (mode, ids) => post('/api/round', cookie, { deckId: studyDeck, mode, ids });
+  const settings = { deckId: studyDeck, newLimit: 1, reviewLimit: 0 };
+  assert.equal((await post('/api/limits', cookie, settings)).status, 200);
+  let round = await (await openRound('learn')).json();
+  async function rate(rating) {
+    const result = await post('/api/review', cookie, {
+      roundId: round.id, version: round.version, cardId: round.card.sourceId, reps: round.card.reps, rating,
+    });
+    assert.equal(result.status, 200);
+    round = await result.json();
+  }
+  await rate(1);
+  assert.equal(round.pending, 1);
+  assert.ok(round.waitingUntil > Date.now());
+  const overview = await get('/api/overview?deck=' + studyDeck, cookie);
+  assert.deepEqual([overview.overview.learned, overview.overview.newRemaining], [0, 0]);
+  assert.equal(overview.overview.resumable.learn, round.id);
+  const expanded = await (await post('/api/limits', cookie, { deckId: studyDeck, extraNewDelta: 10 })).json();
+  assert.equal(expanded.overview.newRemaining, 10);
+  assert.equal(expanded.settings.newLimit, 1);
+
+  const other = await (await post('/api/import', cookie, { name: '满百顺选', csv: bigCsv })).json();
+  round = await (await post('/api/round', cookie, {
+    deckId: other.deckId, mode: 'manual', ids: Array.from({ length: 100 }, (_, index) => 'n' + index),
+  })).json();
+  assert.equal(round.total, 100);
+  await rate(1);
+  for (const id of ['n1', 'n2', 'n3']) {
+    assert.equal(round.card.sourceId, id);
+    await rate(3);
+  }
+  assert.deepEqual([round.card.sourceId, round.kind, round.firstPass], ['n0', 'relearn', 4]);
+  await rate(3);
+  while (round.card) await rate(3);
+  assert.deepEqual([round.firstPass, round.pending, round.waitingUntil], [100, 0, null]);
 
   if (process.env.POLITICAL_FLASH_TEST_CSV) {
     const real = { name: '本机验收', csv: readFileSync(process.env.POLITICAL_FLASH_TEST_CSV, 'utf8') };
